@@ -19,7 +19,7 @@ pipeline {
 
         choice(
             name: 'GIT_BRANCH',
-            choices: ['development', 'main', 'production'],
+            choices: ['main', 'development', 'production'],
             description: 'Git branch containing the configuration files'
         )
 
@@ -132,10 +132,13 @@ ngnix/container/default.conf|/var/jenkins_home/deployment-files/container/defaul
                         }
 
                         if (source.startsWith('/') ||
-                            source.contains('..') ||
-                            destination.contains('..')) {
+                            source.contains('\\') ||
+                            source.split('/').any { it == '..' || it == '.' } ||
+                            !destination.startsWith('/var/jenkins_home/deployment-files/') ||
+                            destination.contains('..') ||
+                            destination.contains('\\')) {
                             error("Invalid path detected: ${mapping}")
-                        }
+}
 
                         if (!fileExists("source-repo/${source}")) {
                             error("Source file does not exist: ${source}")
@@ -364,6 +367,8 @@ ngnix/container/default.conf|/var/jenkins_home/deployment-files/container/defaul
             8. Copied files verified.
             9. Application container deployed.
             10. Application container status verified.
+            11. Host Nginx proxy deployed.
+            12. Reverse proxy HTTP test passed.
 
             ==========================================
             '''

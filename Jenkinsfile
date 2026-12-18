@@ -25,8 +25,8 @@ pipeline {
 
         text(
             name: 'FILE_MAPPINGS',
-            defaultValue: '''ngnix/host/default.conf|/var/jenkins_home/deployment-files/host/default.conf
-ngnix/container/default.conf|/var/jenkins_home/deployment-files/container/default.conf''',
+            defaultValue: '''nginx/host/default.conf|/var/jenkins_home/deployment-files/host/default.conf
+nginx/container/default.conf|/var/jenkins_home/deployment-files/container/default.conf''',
             description: 'Source|Destination mappings, one per line'
         )
     }

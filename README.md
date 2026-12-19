@@ -1,344 +1,459 @@
-# Jenkins–Docker–Nginx Release Automation
-## Architecture, Handover Files and Ubuntu Server Setup Guide
+# Jenkins Staging Server Deployment Guide
 
-**GitHub Repository:** https://github.com/Adhish2005/jenkins-ngnix-release  
-**Target Environment:** Ubuntu Server 22.04 / 24.04 LTS  
-**Project Status:** Local proof of concept completed; company server installation and integration pending.
+**Document type:** Technical setup and handover guide  
+**Platform:** Ubuntu Linux VPS  
+**Deployment model:** Jenkins controller and deployment environment on the same VPS  
+**Purpose:** Reusable deployment automation for multiple staging projects
 
 ---
 
-# PART 1 — SYSTEM ARCHITECTURE
+# 1. Introduction
 
-## 1. Project Objective
+## 1.1 Objective
 
-The objective of this project is to automate the deployment of Docker-based applications using Jenkins.
+This guide explains how to install and configure Jenkins on a Linux staging VPS so that it can automate deployments of multiple websites and applications hosted on that server.
 
-The pipeline automates the process of:
+The setup is designed to support different application types without being tied to a particular website.
 
-1. Retrieving deployment configuration files from GitHub.
-2. Pulling the specified Docker image.
-3. Validating the deployment parameters and configuration files.
-4. Copying configuration files to their required destinations.
-5. Validating Nginx configuration syntax.
-6. Deploying the application container.
-7. Deploying the Nginx reverse proxy container.
-8. Verifying that the containers are running and that HTTP requests can pass through the reverse proxy.
+For example, a website such as `nitindubeymusic.softwarebanwao.com` may be one of the projects deployed through Jenkins. It is not the only intended project, and its application technology is not assumed.
 
-This reduces the need for manual Docker commands and configuration file management during releases.
+The overall objective is to establish:
 
-## 2. Architecture Overview
+- A Jenkins installation on the staging VPS.
+- Dedicated Linux users and controlled deployment permissions.
+- Docker support for projects that require containers.
+- A reusable Jenkins Pipeline defined through a Jenkinsfile.
+- Git repository and branch selection.
+- Project-specific deployment configurations.
+- Deployment verification and rollback.
+- A structure that prevents one project's deployment from affecting other hosted projects.
 
-The system consists of five primary components:
+## 1.2 Important assumptions
 
-- **Jenkins Controller:** Manages pipeline execution, job configuration, parameters and build results.
-- **Jenkins Deployment Agent:** Executes the pipeline commands, checks out the repository and communicates with Docker.
-- **GitHub Repository:** Stores the Jenkinsfile and Nginx configuration files.
-- **Docker Engine:** Pulls images, creates containers, manages networks and performs deployments.
-- **Nginx:** Acts as the reverse proxy and forwards incoming requests to the application container.
+This guide uses the following baseline:
 
-### Deployment architecture
-
-```text
-                 DEVELOPER
-                     |
-                     |
-               Push to GitHub
-                     |
-                     v
-              GITHUB REPOSITORY
-              -----------------
-              Jenkinsfile
-              Nginx Configurations
-              -----------------
-                     |
-                     |
-                     v
-              JENKINS CONTROLLER
-              ------------------
-              Pipeline Management
-              Job Parameters
-              Build Status
-              ------------------
-                     |
-                     |
-                     v
-              DEPLOYMENT AGENT
-              ------------------
-              Git Checkout
-              Parameter Validation
-              File Copying
-              Docker Commands
-              ------------------
-                     |
-                     |
-                     v
-                DOCKER ENGINE
-              ------------------
-              Application Container
-              Nginx Proxy Container
-              Docker Network
-              ------------------
-                     |
-                     |
-                     v
-                NGINX PROXY
-                     |
-                     |
-               HTTP Request
-                     |
-                     v
-              APPLICATION CONTAINER
-```
-
-The Jenkins controller manages the pipeline, while the deployment agent performs the actual deployment operations.
-
-The agent must have access to the Docker daemon and to the filesystem paths used by the pipeline.
-
-For this implementation, the agent and Docker daemon should operate on the same Ubuntu host unless the deployment paths and Docker bind mounts are deliberately configured for a remote Docker environment.
-
-## 3. Application Request Flow
-
-The application deployment consists of two Nginx configurations.
-
-### A. Reverse Proxy Nginx
-
-The reverse proxy is responsible for receiving incoming HTTP requests and forwarding them to the application container.
-
-Its configuration is stored at:
-
-`nginx/host/default.conf`
-
-The important directive is:
-
-```nginx
-proxy_pass http://app:80;
-```
-
-Here, `app` is the Docker container name used as the upstream hostname on the shared Docker network.
-
-### B. Application Container Nginx
-
-The application container has its own Nginx configuration.
-
-Its configuration is stored at:
-
-`nginx/container/default.conf`
-
-It defines the web root and default index page.
-
-### Request flow
-
-```text
-Client
-  |
-  | HTTP request
-  v
-Nginx Reverse Proxy
-  |
-  | Docker network
-  | app:80
-  v
-Application Container
-  |
-  v
-Application Response
-  |
-  v
-Nginx Reverse Proxy
-  |
-  v
-Client
-```
-
-The reverse proxy and application containers must be connected to the same Docker network for the `app` hostname to resolve correctly.
-
-## 4. Pipeline Execution Flow
-
-The Jenkinsfile defines the following stages:
-
-| Stage | Function |
+| Component | Assumption |
 |---|---|
-| Validate Parameters | Checks required deployment parameters. |
-| Pull Docker Image | Downloads and verifies the selected image. |
-| Checkout Repository | Retrieves the selected Git branch. |
-| Validate File Mappings | Checks source and destination paths. |
-| Copy Configuration Files | Copies configuration files to deployment directories. |
-| Validate Nginx Configurations | Runs Nginx syntax checks. |
-| Verify Copied Files | Confirms that the required files exist and are not empty. |
-| Deploy Application Container | Creates the application container. |
-| Deploy Host Nginx Proxy | Creates the reverse proxy container. |
-| Verify Nginx Deployment | Checks container status and tests HTTP connectivity. |
+| Operating system | Ubuntu Server 22.04 or 24.04 LTS |
+| Jenkins | Jenkins LTS |
+| Java | OpenJDK 21 |
+| Jenkins location | Installed directly on the staging VPS |
+| Deployment location | Same VPS |
+| Source control | GitHub or another Git provider |
+| Container runtime | Docker Engine, installed if required |
+| Web server | Existing Nginx or another server, if already configured |
+| Application type | Determined separately for each project |
 
-The pipeline reports success or failure in the Jenkins build output.
+**Important:** These are proposed deployment requirements, not confirmation of the staging server's existing configuration. Inspect the VPS before installing or changing anything.
 
-## 5. Jenkins Parameters
+---
 
-The pipeline accepts four parameters.
+# 2. Understand the architecture
 
-| Parameter | Description |
+The proposed deployment workflow is:
+
+1. A developer pushes changes to a Git repository.
+2. Jenkins receives a manual build request or an approved webhook event.
+3. Jenkins checks out the selected repository and branch.
+4. The Jenkinsfile validates the deployment parameters.
+5. Jenkins identifies the deployment configuration for the selected project.
+6. Jenkins prepares a new release.
+7. The project-specific deployment procedure executes.
+8. Jenkins verifies that the application is running.
+9. If deployment fails, the previous release can be restored.
+
+## 2.1 Architecture diagram
+
+```text
+                  Developer
+                      |
+                      | Git push
+                      v
+                 Git Repository
+                      |
+                      | Webhook / Manual Build
+                      v
+             +--------------------+
+             |   Jenkins on VPS   |
+             |                    |
+             | Jenkinsfile        |
+             | Parameter checks   |
+             | Git checkout       |
+             | Deployment stages  |
+             +--------------------+
+                      |
+                      | Restricted deployment operation
+                      v
+             +--------------------+
+             | Project Registry   |
+             |                    |
+             | Project A config   |
+             | Project B config   |
+             | Deployment scripts |
+             +--------------------+
+                      |
+             +--------+---------+
+             |                  |
+             v                  v
+       Project A            Project B
+       Releases             Releases
+       Service              Service
+       Health check         Health check
+             |                  |
+             +--------+---------+
+                      |
+                      v
+             Existing Web Server
+             / Reverse Proxy
+                      |
+                      v
+              Staging Websites
+```
+
+## 2.2 Core components
+
+| Component | Responsibility |
 |---|---|
-| `DOCKER_IMAGE` | Docker image to be deployed. |
-| `GIT_REPO` | GitHub repository containing the configuration files. |
-| `GIT_BRANCH` | Git branch from which configuration files are retrieved. |
-| `FILE_MAPPINGS` | Source-to-destination mappings for configuration files. |
+| Jenkins | Coordinates the deployment process. |
+| Jenkinsfile | Defines the pipeline stages and deployment workflow. |
+| Git | Stores application code and pipeline definitions. |
+| Docker | Runs containerized applications, where required. |
+| Deployment scripts | Perform controlled project-specific operations. |
+| Nginx | Handles HTTP/HTTPS traffic and reverse proxying, where used. |
+| Project registry | Defines which projects Jenkins is permitted to deploy and how. |
 
-A file mapping uses the following format:
-
-```text
-source/path|destination/path
-```
-
-Current mappings:
-
-```text
-nginx/host/default.conf|/var/jenkins_home/deployment-files/host/default.conf
-
-nginx/container/default.conf|/var/jenkins_home/deployment-files/container/default.conf
-```
-
-The pipeline uses the selected Git branch for configuration checkout. The Jenkins job itself retrieves its Jenkinsfile from the branch configured in Pipeline from SCM.
+The central design principle is project isolation: a deployment targeting Project A must not stop, overwrite, or restart Project B.
 
 ---
 
-# PART 2 — FILES BEING HANDED OVER
+# 3. Prepare the staging VPS
 
-The following files and resources are included in the handover.
+Before installing Jenkins, establish what is already running on the server.
 
-## 6. Repository Contents
+Do not immediately install Docker, replace Nginx configurations, or restart services. The VPS may already host live staging applications.
 
-**Repository:**  
-https://github.com/Adhish2005/jenkins-ngnix-release
+## 3.1 Connect to the server
 
-Relevant repository structure:
+From Windows PowerShell:
 
-```text
-jenkins-ngnix-release/
-│
-├── Jenkinsfile
-│
-└── nginx/
-    ├── host/
-    │   └── default.conf
-    │
-    └── container/
-        └── default.conf
+```powershell
+ssh username@SERVER_IP
 ```
 
-### File 1: Jenkinsfile
+Replace `username` and `SERVER_IP` with the server administrator's supplied details.
 
-Contains the complete declarative Jenkins pipeline.
+Once connected, you are working in the Ubuntu terminal.
 
-It defines:
-
-- Pipeline agent requirements.
-- Deployment parameters.
-- GitHub checkout.
-- Docker image retrieval.
-- Configuration validation and copying.
-- Nginx configuration testing.
-- Container deployment.
-- Deployment verification.
-
-### File 2: nginx/host/default.conf
-
-Contains the Nginx reverse proxy configuration.
-
-It defines how incoming requests are forwarded to the application container.
-
-### File 3: nginx/container/default.conf
-
-Contains the Nginx configuration intended for the application container.
-
-It defines the document root and default index page.
-
-### File 4: Technical Handover and Setup Guide
-
-This document explains the architecture, installation prerequisites, server setup, pipeline configuration, testing and known limitations.
-
-## 7. Additional Requirements
-
-The following are infrastructure requirements rather than repository files:
-
-- Ubuntu Server.
-- Java runtime supported by the selected Jenkins release.
-- Jenkins.
-- Git.
-- Docker Engine and Docker CLI.
-- Jenkins Pipeline and Git integration.
-- A Jenkins agent with the `deployment-agent` label.
-- Access to the Docker daemon.
-- Required filesystem permissions.
-- Network access to GitHub and the Docker image registry.
-
-No local machine configuration, Docker Desktop configuration or local Docker-in-Docker environment needs to be transferred.
-
----
-
-# PART 3 — UBUNTU SERVER SETUP GUIDE
-
-## 8. Installation Assumptions
-
-This guide assumes:
-
-- Ubuntu Server 22.04 or 24.04 LTS.
-- A user account with sudo privileges.
-- Internet access for package installation and image downloads.
-- Jenkins and Docker Engine installed on the same server for the initial setup.
-- The application image is compatible with Nginx and supports the configuration mount used in the Jenkinsfile.
-
-For a small test environment, a starting point of 2–4 CPU cores, 4–8 GB RAM and sufficient storage for Jenkins data, Docker images and application logs is reasonable. Production sizing should be based on workload.
-
-**Architecture note:** If the company already operates a Jenkins controller, it does not need to install another controller. It can use this Ubuntu server as a dedicated deployment agent instead. In that arrangement, the agent must be registered with the existing Jenkins controller and given the `deployment-agent` label.
-
-## 9. Step 1 — Update Ubuntu
-
-Connect to the Ubuntu server through SSH or its terminal.
-
-Update the package index and installed packages:
-
-```bash
-sudo apt update
-sudo apt upgrade -y
-```
-
-Install the basic utilities:
-
-```bash
-sudo apt install -y \
-    ca-certificates \
-    curl \
-    wget \
-    gnupg \
-    git \
-    fontconfig \
-    openssh-client
-```
-
-Verify the Ubuntu version:
+## 3.2 Check the operating system
 
 ```bash
 cat /etc/os-release
+uname -a
 ```
 
-## 10. Step 2 — Install Docker Engine
+Check available disk space:
 
-Docker Engine is responsible for running the application and Nginx containers.
+```bash
+df -h
+```
 
-The installation below uses Docker's official Ubuntu package repository.
+Check memory:
 
-### 10.1 Add Docker's official signing key
+```bash
+free -h
+```
+
+Check CPU resources:
+
+```bash
+nproc
+```
+
+Jenkins' Linux installation documentation lists 4 GB or more RAM and 50 GB or more disk as general starting recommendations. Actual requirements depend on the number of jobs, builds, applications and Docker images.
+
+## 3.3 Inspect existing services
+
+Check active listening ports:
+
+```bash
+sudo ss -tulpn
+```
+
+Check existing processes:
+
+```bash
+ps auxww | grep -E 'nginx|apache2|httpd|node|php-fpm|docker' | grep -v grep
+```
+
+If Nginx is installed:
+
+```bash
+sudo systemctl status nginx
+```
+
+Inspect enabled website configurations:
+
+```bash
+ls -l /etc/nginx/sites-enabled/
+```
+
+Inspect the complete Nginx configuration:
+
+```bash
+sudo nginx -T
+```
+
+The last command may reveal credentials or other sensitive configuration values. Do not share its complete output publicly.
+
+If Docker is already installed:
+
+```bash
+sudo docker ps -a
+```
+
+**Checkpoint:** Document the current services, occupied ports, existing website directories and Docker containers before proceeding.
+
+---
+
+# 4. Update the operating system
+
+Update the package list:
+
+```bash
+sudo apt update
+```
+
+Install available updates:
+
+```bash
+sudo apt upgrade -y
+```
+
+Install basic utilities:
+
+```bash
+sudo apt install -y curl wget git ca-certificates gnupg fontconfig
+```
+
+Check Git:
+
+```bash
+git --version
+```
+
+These utilities will be used during Jenkins installation and repository checkout.
+
+---
+
+# 5. Install Java 21
+
+Jenkins requires a supported Java runtime.
+
+Install OpenJDK 21:
+
+```bash
+sudo apt install -y openjdk-21-jre
+```
+
+Verify the installation:
+
+```bash
+java -version
+```
+
+Expected output should identify Java 21.
+
+Java is the runtime environment in which Jenkins itself executes. It is not necessarily the programming language used by the websites Jenkins deploys.
+
+---
+
+# 6. Install Jenkins LTS
+
+The Long-Term Support release is recommended for this staging setup.
+
+## 6.1 Add the official Jenkins signing key
+
+```bash
+sudo mkdir -p /etc/apt/keyrings
+
+sudo wget -O /etc/apt/keyrings/jenkins-keyring.asc \
+https://pkg.jenkins.io/debian-stable/jenkins.io-2026.key
+```
+
+## 6.2 Add the Jenkins package repository
+
+```bash
+echo "deb [signed-by=/etc/apt/keyrings/jenkins-keyring.asc] \
+https://pkg.jenkins.io/debian-stable binary/" | \
+sudo tee /etc/apt/sources.list.d/jenkins.list > /dev/null
+```
+
+## 6.3 Install Jenkins
+
+```bash
+sudo apt update
+sudo apt install -y jenkins
+```
+
+The package installation creates a Linux service account named `jenkins` and configures Jenkins as a system service.
+
+## 6.4 Start Jenkins
+
+```bash
+sudo systemctl enable jenkins
+sudo systemctl start jenkins
+```
+
+Check the service:
+
+```bash
+sudo systemctl status jenkins
+```
+
+Jenkins normally listens on port 8080.
+
+Check whether that port is occupied:
+
+```bash
+sudo ss -tulpn | grep 8080
+```
+
+If another service already uses port 8080, resolve the conflict before proceeding. Do not blindly change the port or stop the existing service.
+
+## 6.5 Retrieve the initial administrator password
+
+```bash
+sudo cat /var/lib/jenkins/secrets/initialAdminPassword
+```
+
+Open Jenkins through the approved management route.
+
+For an initial local test, this may be:
+
+```text
+http://SERVER_IP:8080
+```
+
+Do not expose port 8080 publicly as the permanent management interface. Restrict access using a VPN, private network or IP allowlist, and use HTTPS through an approved reverse proxy.
+
+## 6.6 Complete initial setup
+
+In the Jenkins web interface:
+
+1. Enter the initial administrator password.
+2. Select **Install suggested plugins**.
+3. Create the first administrator account.
+4. Set the Jenkins URL appropriately.
+5. Sign in with the new administrator account.
+
+Recommended plugins include:
+
+- Pipeline
+- Git
+- Credentials Binding
+- Pipeline Stage View
+- GitHub integration, if GitHub is used
+
+Plugin availability can vary by Jenkins release. Install only the plugins required by the deployment workflow.
+
+---
+
+# 7. Configure Jenkins security and execution
+
+Jenkins must be able to execute deployment jobs, but it should not receive unrestricted access to the VPS.
+
+## 7.1 Understand the Jenkins Linux account
+
+Check the account:
+
+```bash
+id jenkins
+```
+
+Check the Jenkins service configuration:
+
+```bash
+systemctl cat jenkins
+```
+
+The standard package installation runs Jenkins under the `jenkins` Linux account.
+
+Do not run Jenkins as root.
+
+## 7.2 Avoid unrestricted Docker access
+
+Docker management can effectively provide root-level control over the host.
+
+Adding Jenkins to the `docker` group is therefore not a harmless permission change.
+
+Avoid doing this without an explicit security decision:
+
+```bash
+sudo usermod -aG docker jenkins
+```
+
+Instead, use a restricted deployment interface. Jenkins should be permitted to execute approved deployment scripts rather than arbitrary administrative commands.
+
+The deployment scripts should be:
+
+- Owned by root.
+- Not writable by Jenkins.
+- Restricted to approved project identifiers.
+- Validated against an administrator-maintained project registry.
+- Unable to execute arbitrary user-supplied shell commands.
+
+## 7.3 Create a deployment account
+
+Create a dedicated account for deployment operations:
+
+```bash
+sudo adduser --disabled-password --gecos "" deploy-runner
+```
+
+This account will be used as the controlled deployment identity.
+
+It should not receive unrestricted sudo access or membership in the Docker group.
+
+The root-owned deployment interface described later will perform only approved operations.
+
+---
+
+# 8. Install Docker Engine
+
+Docker is required for projects deployed as containers. It is not mandatory for static websites or applications hosted directly on the operating system.
+
+If Docker is already installed and working, inspect the existing installation before changing it.
+
+## 8.1 Add the official Docker repository
+
+Install prerequisites:
+
+```bash
+sudo apt update
+sudo apt install -y ca-certificates curl
+```
+
+Create the keyring directory:
 
 ```bash
 sudo install -m 0755 -d /etc/apt/keyrings
+```
 
+Download Docker's official signing key:
+
+```bash
 sudo curl -fsSL \
 https://download.docker.com/linux/ubuntu/gpg \
 -o /etc/apt/keyrings/docker.asc
+```
 
+Set permissions:
+
+```bash
 sudo chmod a+r /etc/apt/keyrings/docker.asc
 ```
 
-### 10.2 Add the Docker repository
+Add the repository:
 
 ```bash
 sudo tee /etc/apt/sources.list.d/docker.sources <<EOF
@@ -351,693 +466,933 @@ Signed-By: /etc/apt/keyrings/docker.asc
 EOF
 ```
 
-Update the package index:
+Update package information:
 
 ```bash
 sudo apt update
 ```
 
-### 10.3 Install Docker Engine
+## 8.2 Install Docker
 
 ```bash
 sudo apt install -y \
-    docker-ce \
-    docker-ce-cli \
-    containerd.io \
-    docker-buildx-plugin \
-    docker-compose-plugin
+docker-ce \
+docker-ce-cli \
+containerd.io \
+docker-buildx-plugin \
+docker-compose-plugin
 ```
 
-### 10.4 Enable Docker
+## 8.3 Start Docker
 
 ```bash
 sudo systemctl enable docker
 sudo systemctl start docker
 ```
 
-Verify Docker:
+Verify:
 
 ```bash
 sudo systemctl status docker
-```
-
-Check the Docker version:
-
-```bash
-sudo docker --version
-```
-
-Test Docker:
-
-```bash
 sudo docker run hello-world
 ```
 
-A successful test should display a message confirming that Docker can download and run a container.
-
-## 11. Step 3 — Install Java
-
-Jenkins requires a supported Java runtime.
-
-For a current Jenkins LTS installation, use Java 21.
-
-Install it:
+Verify Docker Compose:
 
 ```bash
-sudo apt install -y openjdk-21-jre
+sudo docker compose version
 ```
 
-Verify:
+**Important firewall consideration:** Docker-published container ports can bypass some UFW firewall rules. Before publishing ports, review Docker's firewall guidance and the server's actual firewall configuration. Prefer binding application containers to localhost when they are accessed through a reverse proxy.
+
+---
+
+# 9. Establish the deployment directory structure
+
+Keep the deployment system separate from Jenkins' own working directory.
+
+The Jenkins package normally uses `/var/lib/jenkins` as its home directory. Your local proof of concept used `/var/jenkins_home`, which must not be assumed to exist on this VPS.
+
+Create the proposed directory structure:
 
 ```bash
-java -version
+sudo mkdir -p /srv/jenkins-deployments/projects
+sudo mkdir -p /srv/jenkins-deployments/scripts
+
+sudo mkdir -p /srv/deployments
+sudo mkdir -p /srv/deployment-backups
 ```
 
-The command should report Java 21.
-
-## 12. Step 4 — Install Jenkins
-
-Add the official Jenkins LTS repository.
-
-### 12.1 Add the Jenkins signing key
-
-```bash
-sudo wget -O /etc/apt/keyrings/jenkins-keyring.asc \
-https://pkg.jenkins.io/debian-stable/jenkins.io-2026.key
-```
-
-### 12.2 Add the Jenkins repository
-
-```bash
-echo "deb [signed-by=/etc/apt/keyrings/jenkins-keyring.asc] \
-https://pkg.jenkins.io/debian-stable binary/" | \
-sudo tee /etc/apt/sources.list.d/jenkins.list > /dev/null
-```
-
-### 12.3 Install Jenkins
-
-```bash
-sudo apt update
-sudo apt install -y jenkins
-```
-
-### 12.4 Start Jenkins
-
-```bash
-sudo systemctl enable jenkins
-sudo systemctl start jenkins
-```
-
-Verify:
-
-```bash
-sudo systemctl status jenkins
-```
-
-Jenkins should report that the service is active and running.
-
-### 12.5 Access Jenkins
-
-By default, Jenkins listens on port 8080.
-
-Open:
+Example structure:
 
 ```text
-http://SERVER-IP:8080
+/srv/
+│
+├── jenkins-deployments/
+│   ├── projects/
+│   │   ├── project-a/
+│   │   │   └── deployment-config/
+│   │   └── project-b/
+│   │       └── deployment-config/
+│   │
+│   └── scripts/
+│       └── deploy-project
+│
+├── deployments/
+│   ├── project-a/
+│   │   ├── releases/
+│   │   └── shared/
+│   │
+│   └── project-b/
+│       ├── releases/
+│       └── shared/
+│
+└── deployment-backups/
 ```
 
-For initial setup, retrieve the administrator password:
+Each project should have:
 
-```bash
-sudo cat /var/lib/jenkins/secrets/initialAdminPassword
-```
+- Its own deployment directory.
+- Its own configuration.
+- Its own service or container identity.
+- Its own health-check procedure.
+- Its own rollback procedure.
 
-Enter this password in the Jenkins setup screen.
+Do not make the whole `/srv` directory writable by Jenkins.
 
-Follow the initial setup wizard:
+## 9.1 Project registry
 
-1. Unlock Jenkins.
-2. Install suggested plugins.
-3. Create an administrator account.
-4. Configure the Jenkins URL.
-5. Complete the setup.
+The project registry is an administrator-controlled list of permitted deployments.
 
-For company use, Jenkins should be protected by authentication and preferably placed behind an HTTPS reverse proxy or approved internal access gateway.
-
-## 13. Step 5 — Install Required Jenkins Plugins
-
-Open:
-
-**Manage Jenkins → Plugins**
-
-Ensure the following plugins are installed:
-
-| Plugin | Purpose |
-|---|---|
-| Pipeline | Supports declarative and scripted Jenkins pipelines. |
-| Git | Allows Jenkins to retrieve source code from Git repositories. |
-| GitHub | Provides GitHub integration and webhook functionality when required. |
-| Credentials | Manages credentials used by Jenkins. |
-
-Some installations may already include these plugins through the suggested plugin installation.
-
-Restart Jenkins if requested by the plugin manager.
-
-## 14. Step 6 — Prepare Jenkins for Docker Access
-
-The Jenkins pipeline runs Docker commands from the deployment agent.
-
-For this single-server installation, the Jenkins service account needs access to Docker.
-
-Add Jenkins to the Docker group:
-
-```bash
-sudo usermod -aG docker jenkins
-```
-
-Restart Jenkins:
-
-```bash
-sudo systemctl restart jenkins
-```
-
-Check group membership:
-
-```bash
-id jenkins
-```
-
-The output should include the `docker` group.
-
-Check Docker access as Jenkins:
-
-```bash
-sudo -u jenkins docker version
-```
-
-The Docker client and server information should be displayed.
-
-**Security warning:** Membership in the Docker group effectively grants root-level control over the host. This is a significant privilege. For production, the company should approve this access model or use a dedicated, tightly controlled deployment agent and an appropriately restricted deployment architecture. Do not expose the Docker socket over an unauthenticated network connection.
-
-## 15. Step 7 — Configure the Jenkins Deployment Agent
-
-The Jenkinsfile contains:
-
-```groovy
-agent {
-    label 'deployment-agent'
-}
-```
-
-This means Jenkins must have an available agent with the exact label:
+For example:
 
 ```text
-deployment-agent
+project-a:
+  deployment_type: static
+  deployment_root: /srv/deployments/project-a
+  health_check: project-a-health-check
+
+project-b:
+  deployment_type: docker-compose
+  deployment_root: /srv/deployments/project-b
+  health_check: project-b-health-check
 ```
 
-For the single-server installation in this guide, the built-in Jenkins node can execute the pipeline.
+This is illustrative configuration, not a ready-to-run file format.
 
-### Configure the node
+The actual registry format and parser must be agreed upon when the deployment scripts are implemented.
 
-1. Open Jenkins.
-2. Navigate to **Manage Jenkins → Nodes**.
-3. Select the built-in node, commonly named `Built-In Node`.
-4. Select **Configure**.
-5. Find the node labels field.
-6. Add:
+Jenkins must not be allowed to choose arbitrary deployment directories or overwrite arbitrary server files.
+
+---
+
+# 10. Configure restricted deployment permissions
+
+A secure deployment model separates Jenkins pipeline execution from privileged server operations.
+
+The intended flow is:
 
 ```text
-deployment-agent
+Jenkins
+   |
+   | Approved project name and release reference
+   v
+Restricted deployment command
+   |
+   | Validates project against registry
+   v
+Project-specific deployment procedure
+   |
+   v
+Application service or container
 ```
 
-7. Save the configuration.
+## 10.1 Deployment script requirements
 
-Ensure that the node has at least one available executor.
-
-The Jenkins pipeline should now be able to select the node using the label specified in the Jenkinsfile.
-
-**Production recommendation:** A dedicated deployment agent is preferable to running deployment workloads on the Jenkins controller. If a separate agent is used, install Java, Git and Docker CLI on that agent, configure its connection to Jenkins, and assign the `deployment-agent` label to that agent instead.
-
-## 16. Step 8 — Create the Deployment Directory
-
-The Jenkinsfile uses this directory:
+The deployment script should be owned by root and stored in:
 
 ```text
-/var/jenkins_home/deployment-files/
+/usr/local/sbin/deploy-project
 ```
 
-Create it:
+It should:
+
+1. Accept only approved project identifiers.
+2. Reject unknown projects.
+3. Load the project's approved deployment configuration.
+4. Validate the requested release.
+5. Deploy only within the project's permitted directory.
+6. Restart only that project's service or container.
+7. Perform a health check.
+8. Restore the previous release if the deployment fails.
+
+The script must not accept an arbitrary shell command or arbitrary destination path from Jenkins.
+
+## 10.2 Set ownership
+
+After creating the script and reviewing it:
 
 ```bash
-sudo mkdir -p /var/jenkins_home/deployment-files/host
-
-sudo mkdir -p /var/jenkins_home/deployment-files/container
+sudo chown root:root /usr/local/sbin/deploy-project
+sudo chmod 750 /usr/local/sbin/deploy-project
 ```
 
-Give the Jenkins service account ownership:
+The actual script implementation is deliberately project-registry-dependent. It should not be copied from a generic example and enabled without testing.
+
+## 10.3 Configure sudoers narrowly
+
+Use:
 
 ```bash
-sudo chown -R jenkins:jenkins /var/jenkins_home/deployment-files
+sudo visudo -f /etc/sudoers.d/jenkins-deployment
 ```
 
-Set appropriate permissions:
-
-```bash
-sudo chmod -R 750 /var/jenkins_home/deployment-files
-```
-
-The directory should now be writable by Jenkins.
-
-**Important:** The directory must exist on the Docker daemon host as well as in the deployment agent's filesystem. This is necessary because Docker bind mounts resolve source paths on the Docker daemon host.
-
-The instructions in this guide assume that both are the same Ubuntu server.
-
-## 17. Step 9 — Create the Docker Network
-
-The Jenkinsfile uses this Docker network:
+An illustrative rule for a fixed deployment entry point is:
 
 ```text
-local-release_release-network
+jenkins ALL=(root) NOPASSWD: /usr/local/sbin/deploy-project
 ```
 
-Create the network:
+This is only safe if the script itself performs strict project and argument validation. Do not expose an unrestricted shell or a general-purpose command runner through sudo.
+
+Validate the sudoers configuration:
 
 ```bash
-sudo docker network create local-release_release-network
+sudo visudo -c
 ```
 
-Verify:
+A stricter implementation can use a dedicated wrapper and fixed argument format. The exact rule must match the final script and its accepted arguments.
 
-```bash
-sudo docker network ls
-```
+---
 
-The network should appear in the list.
+# 11. Configure the Jenkins deployment job
 
-This network allows the application and reverse proxy containers to communicate using their Docker container names.
+The Jenkins job will retrieve its pipeline definition from source control.
 
-The network must exist before the pipeline attempts deployment.
+This keeps the Jenkinsfile version-controlled and makes pipeline changes auditable.
 
-## 18. Step 10 — Check Port Availability
+## 11.1 Prepare the Git repository
 
-The Jenkinsfile publishes the reverse proxy using:
-
-```text
-8081:80
-```
-
-This means:
-
-- Port 8081 is exposed on the Ubuntu host.
-- Port 80 is used inside the Nginx proxy container.
-
-Check whether port 8081 is already in use:
-
-```bash
-sudo ss -tulpn | grep ':8081'
-```
-
-If the port is occupied, the team must change the port mapping in the Jenkinsfile and ensure the host firewall and network policy allow the intended traffic.
-
-Do not expose deployment or administration ports publicly unless explicitly required and approved.
-
-## 19. Step 11 — Configure the Jenkins Pipeline Job
-
-Once Jenkins and Docker are ready, configure the release pipeline.
-
-### 19.1 Create a new job
-
-1. Open Jenkins.
-2. Select **New Item**.
-3. Enter a name, for example:
-
-```text
-nginx-release-pipeline
-```
-
-4. Select **Pipeline**.
-5. Click OK.
-
-### 19.2 Configure Pipeline from SCM
-
-Under the Pipeline section:
-
-1. Select **Pipeline script from SCM**.
-2. Select **Git**.
-3. Enter the repository URL:
+Your existing proof-of-concept repository is:
 
 ```text
 https://github.com/Adhish2005/jenkins-ngnix-release.git
 ```
 
-4. Set the branch specification:
+The repository contains the Jenkinsfile and Nginx configuration files used in the local demonstration.
+
+The company may either:
+
+- Reuse this repository after adapting it for the staging environment; or
+- Create a dedicated deployment repository containing the reusable pipeline and project deployment definitions.
+
+The second option can be cleaner when multiple application repositories are being deployed through one shared Jenkins installation.
+
+## 11.2 Add Git credentials
+
+If a repository is private:
+
+1. Open Jenkins.
+2. Navigate to **Manage Jenkins**.
+3. Open **Credentials**.
+4. Select the appropriate credentials store and domain.
+5. Add a credential for the Git provider.
+6. Use a suitable personal access token or SSH deploy key.
+7. Give the credential a clear ID, such as `staging-git-credentials`.
+
+Use the credential ID in the job configuration. Do not hardcode tokens or passwords inside the Jenkinsfile.
+
+Use separate credentials for separate responsibilities where appropriate.
+
+## 11.3 Create a Pipeline job
+
+1. Open the Jenkins dashboard.
+2. Select **New Item**.
+3. Enter a name, for example:
 
 ```text
-*/main
+Staging-Deployment
 ```
 
-5. Set the script path:
+4. Select **Pipeline**.
+5. Click **OK**.
+6. Scroll to the Pipeline section.
+7. Select **Pipeline script from SCM**.
+8. Set SCM to **Git**.
+9. Enter the repository URL.
+10. Select the appropriate credentials.
+11. Specify the branch containing the Jenkinsfile.
+12. Set the Script Path to:
 
 ```text
 Jenkinsfile
 ```
 
-6. Save the job.
+13. Save the job.
 
-If the repository is private, configure a Jenkins credential and select it in the Git configuration.
+The Jenkinsfile should be located at the root of the selected repository unless the Script Path specifies another location.
 
-### 19.3 Configure job parameters
+---
 
-The Jenkinsfile defines its own parameters:
+# 12. Jenkinsfile: understanding the existing implementation
 
-| Parameter | Default |
+The Jenkinsfile is the central part of the automation.
+
+It defines the sequence of actions Jenkins performs when a build is started.
+
+Your local proof of concept already established the main pipeline workflow. The staging implementation should retain that structure while making deployment operations project-specific.
+
+## 12.1 Existing parameters
+
+Your local pipeline used the following parameters:
+
+| Parameter | Purpose |
 |---|---|
-| DOCKER_IMAGE | nginx:alpine |
-| GIT_REPO | Repository URL |
-| GIT_BRANCH | main |
-| FILE_MAPPINGS | Two Nginx configuration mappings |
+| `DOCKER_IMAGE` | Specifies the Docker image to deploy. |
+| `GIT_REPO` | Specifies the application repository. |
+| `GIT_BRANCH` | Selects the Git branch. |
+| `FILE_MAPPINGS` | Defines repository source paths and host destination paths. |
 
-The expected file mappings are:
+The file mapping format used in the proof of concept was:
+
+```text
+source/path/in/repository|destination/path/on/host
+```
+
+For example:
 
 ```text
 nginx/host/default.conf|/var/jenkins_home/deployment-files/host/default.conf
-
 nginx/container/default.conf|/var/jenkins_home/deployment-files/container/default.conf
 ```
 
-Use the exact `nginx` spelling in the source paths.
+These paths are examples from the local Docker setup. They must be replaced with approved staging paths.
 
-The Jenkinsfile already declares the parameters. Avoid creating conflicting duplicate parameter definitions in the job configuration.
+## 12.2 Recommended staging parameters
 
-## 20. Step 12 — Verify the Deployment Image
+For a reusable multi-project pipeline, introduce a project selector and deployment method.
 
-The default image is:
+| Parameter | Description |
+|---|---|
+| `PROJECT_NAME` | Selects a registered project. |
+| `GIT_REPO` | Repository containing the application. |
+| `GIT_BRANCH` | Branch to deploy. |
+| `DEPLOYMENT_TYPE` | Application deployment method. |
+| `DOCKER_IMAGE` | Docker image, where applicable. |
+| `FILE_MAPPINGS` | Approved file mappings, where applicable. |
 
-```text
-nginx:alpine
-```
+The `PROJECT_NAME` parameter should offer only projects registered by an administrator.
 
-This image is used for the proof of concept.
+The `DEPLOYMENT_TYPE` parameter should not be the only source of deployment authority. The project registry must also confirm the approved deployment method.
 
-The application container deployment stage mounts the application Nginx configuration into:
+A user must not be able to turn a static website deployment into an unrestricted Docker or host-level deployment by changing a parameter.
 
-```text
-/etc/nginx/conf.d/default.conf
-```
+## 12.3 Existing pipeline stages
 
-Therefore, the selected application image must be compatible with this configuration path and must run Nginx.
+The local Jenkinsfile included the following major stages.
 
-Before using a real company image, verify:
+| Stage | Purpose |
+|---|---|
+| Validate Parameters | Checks supplied values. |
+| Pull Docker Image | Downloads the required Docker image. |
+| Checkout Repository | Retrieves the selected Git branch. |
+| Validate File Mappings | Checks source and destination mappings. |
+| Copy Configuration Files | Copies approved configuration files. |
+| Validate Nginx Configurations | Checks the Nginx configuration syntax. |
+| Verify Copied Files | Confirms expected files exist. |
+| Deploy Application Container | Starts the application container. |
+| Deploy Host Nginx Proxy | Starts the reverse proxy container. |
+| Verify Nginx Deployment | Checks whether the proxy responds. |
 
-- It contains Nginx.
-- It supports the expected configuration directory.
-- It listens on port 80, or the upstream configuration is changed accordingly.
-- The document root and application content are correct.
-- Its startup command is compatible with the deployment procedure.
+These stages were appropriate for the local Nginx-based demonstration.
 
-If the company application uses a different runtime, such as Node.js, Java or another web server, the application deployment stage and Nginx configuration must be adapted.
+For the reusable staging pipeline, they should be adapted as follows:
 
-## 21. Step 13 — Run the First Manual Deployment
+| Existing stage | Staging implementation |
+|---|---|
+| Validate Parameters | Retain and strengthen validation. |
+| Pull Docker Image | Run only for Docker-based projects. |
+| Checkout Repository | Retain. |
+| Validate File Mappings | Retain with strict destination allowlists. |
+| Copy Configuration Files | Retain where the project requires it. |
+| Validate Nginx Configurations | Run only when Nginx configuration is part of the project deployment. |
+| Verify Copied Files | Retain. |
+| Deploy Application Container | Replace with a project-specific deployment operation. |
+| Deploy Host Nginx Proxy | Avoid replacing the shared reverse proxy; update only approved project-specific configuration if required. |
+| Verify Nginx Deployment | Replace or extend with application-specific health checks. |
 
-Before configuring automatic GitHub triggers, run the pipeline manually.
+Additional stages should include release preparation, backup, deployment and rollback.
 
-1. Open the Jenkins release job.
-2. Select **Build with Parameters**.
-3. Confirm the Docker image.
-4. Confirm the repository URL.
-5. Select `main` as the Git branch.
-6. Confirm both file mappings.
-7. Start the build.
-
-Open the build's **Console Output**.
-
-The pipeline should execute each stage in order.
-
-A successful execution should show:
-
-- Parameters validated.
-- Docker image pulled.
-- Repository checked out.
-- Configuration files validated.
-- Configuration files copied.
-- Nginx syntax checks passed.
-- Application container deployed.
-- Reverse proxy container deployed.
-- HTTP verification passed.
-
-## 22. Step 14 — Verify Docker Deployment
-
-On the Ubuntu server, inspect running containers:
-
-```bash
-sudo docker ps
-```
-
-The following container names should be present:
+## 12.4 Recommended final pipeline flow
 
 ```text
-app
-release-nginx
+Start Build
+    |
+    v
+Validate Parameters
+    |
+    v
+Load Project Configuration
+    |
+    v
+Checkout Repository
+    |
+    v
+Validate Source Files and Mappings
+    |
+    v
+Prepare New Release
+    |
+    v
+Run Project-Specific Deployment
+    |
+    v
+Verify Application Health
+    |
+    +---- Success ----> Mark Build Successful
+    |
+    +---- Failure ----> Restore Previous Release
+                         |
+                         v
+                    Mark Build Failed
 ```
 
-Inspect the Docker network:
+## 12.5 Important changes from the local proof of concept
 
-```bash
-sudo docker network inspect local-release_release-network
-```
+The following assumptions in the local Jenkinsfile must not be carried over unchanged:
 
-Both containers should be attached to the network.
+| Local assumption | Required staging change |
+|---|---|
+| `/var/jenkins_home` | Use the actual approved staging paths. The Jenkins package normally uses `/var/lib/jenkins` for its home. |
+| `local-release_release-network` | Use a project-specific network or an existing approved network. |
+| Container name `app` | Use a project-specific container or service name. |
+| Container name `release-nginx` | Do not use a generic shared proxy container. |
+| Port `8081:80` | Use the project's approved network and port allocation. |
+| Generic configuration destination | Restrict destinations to the selected project's allowlist. |
+| Remove old containers before starting new ones | Use controlled replacement, health checks and rollback. |
 
-Check the application container logs:
-
-```bash
-sudo docker logs app
-```
-
-Check the reverse proxy logs:
-
-```bash
-sudo docker logs release-nginx
-```
-
-Inspect the loaded reverse proxy configuration:
-
-```bash
-sudo docker exec release-nginx nginx -T
-```
-
-## 23. Step 15 — Test HTTP Connectivity
-
-The reverse proxy is currently exposed on port 8081.
-
-Run:
-
-```bash
-curl -i http://localhost:8081/
-```
-
-A successful HTTP response indicates that the proxy is responding.
-
-For an additional test, inspect the response from inside the proxy container:
-
-```bash
-sudo docker exec release-nginx wget -qO- http://127.0.0.1/
-```
-
-The current test image may return the default Nginx welcome page.
-
-For a real application, replace this basic test with an application-specific health endpoint and verify the expected response content.
+**Critical warning:** The local proof-of-concept pipeline removes existing `app` and `release-nginx` containers before starting replacements. That is acceptable only within its isolated test environment. On a shared VPS, those names or ports may belong to other projects. Reusing the logic unchanged could interrupt unrelated websites.
 
 ---
 
-# PART 4 — AUTOMATIC GITHUB DEPLOYMENT
+# 13. Recommended Jenkinsfile design for staging
 
-## 24. Webhook Integration
+The final pipeline should act as an orchestrator.
 
-Automatic deployment is not required for the initial manual installation.
+It should validate and prepare the deployment, then invoke the restricted deployment interface.
 
-Once the manual pipeline is working, GitHub webhook integration can be configured.
+A simplified conceptual Jenkinsfile structure is shown below. It is an architectural template, not a complete production-ready Jenkinsfile.
 
-The intended workflow is:
+```groovy
+pipeline {
+    agent any
 
-1. A developer pushes changes to GitHub.
-2. GitHub sends a push notification to Jenkins.
-3. Jenkins receives the notification.
-4. The configured release job starts.
-5. The pipeline retrieves the relevant configuration files.
-6. Deployment is executed.
+    parameters {
+        choice(
+            name: 'PROJECT_NAME',
+            choices: ['project-a', 'project-b'],
+            description: 'Registered staging project'
+        )
 
-### Jenkins configuration
+        string(
+            name: 'GIT_REPO',
+            defaultValue: '',
+            description: 'Application Git repository'
+        )
 
-Open the Jenkins job:
+        choice(
+            name: 'GIT_BRANCH',
+            choices: ['development', 'production'],
+            description: 'Branch to deploy'
+        )
+    }
 
-**Configure → Build Triggers**
+    stages {
+        stage('Validate Parameters') {
+            steps {
+                echo 'Validating deployment request'
+            }
+        }
 
-Enable:
+        stage('Load Project Configuration') {
+            steps {
+                echo 'Loading approved project configuration'
+            }
+        }
 
-`GitHub hook trigger for GITScm polling`
+        stage('Checkout Repository') {
+            steps {
+                echo 'Checking out selected application branch'
+            }
+        }
 
-### GitHub configuration
+        stage('Validate Deployment Files') {
+            steps {
+                echo 'Checking required files and paths'
+            }
+        }
 
-Open the repository:
+        stage('Prepare Release') {
+            steps {
+                echo 'Preparing isolated release directory'
+            }
+        }
 
-**Settings → Webhooks → Add webhook**
+        stage('Deploy Application') {
+            steps {
+                echo 'Calling restricted project deployment procedure'
+            }
+        }
 
-The payload URL should be:
+        stage('Verify Deployment') {
+            steps {
+                echo 'Checking application health'
+            }
+        }
+    }
 
-```text
-https://JENKINS-PUBLIC-URL/github-webhook/
+    post {
+        success {
+            echo 'Deployment completed successfully'
+        }
+
+        failure {
+            echo 'Deployment failed; rollback procedure required'
+        }
+    }
+}
 ```
 
-Set the content type to:
+This example demonstrates the structure only. The `echo` statements do not deploy anything.
 
-```text
-application/json
-```
+The production implementation must include the actual Git checkout, credentials, project registry lookup, file validation, restricted deployment command, health checks and rollback behaviour.
 
-Select push events.
+## 13.1 Recommended execution responsibilities
 
-The Jenkins endpoint must be reachable from GitHub. A private internal Jenkins server can instead use an approved company network integration or other supported event delivery mechanism.
+Jenkins should:
 
-### Branch selection consideration
+- Receive the deployment request.
+- Validate parameters.
+- Check out the application code.
+- Verify that the selected project is registered.
+- Prepare the release input.
+- Invoke the approved deployment command.
+- Record the outcome.
 
-The Jenkinsfile uses a separate `GIT_BRANCH` parameter to select the configuration branch.
+The deployment script should:
 
-A webhook event does not automatically guarantee that this parameter will be set to the branch that triggered the event.
+- Validate the project identifier again.
+- Read the trusted project configuration.
+- Control filesystem permissions.
+- Deploy the application.
+- Restart only the appropriate service or container.
+- Perform the rollback if required.
 
-The company should decide whether:
-
-- The webhook job always deploys `main`.
-- Separate jobs are used for development and production.
-- The pipeline is modified to use the webhook's actual branch.
-
-Automatic production deployment should also follow the company's approval policy.
+This division makes the Jenkinsfile reusable while keeping privileged operations under server-side control.
 
 ---
 
-# PART 5 — PRODUCTION READINESS AND HANDOVER NOTES
+# 14. Support multiple application types
 
-## 25. Important Changes Required Before Production
+The pipeline framework should support several deployment methods.
 
-The current pipeline demonstrates the deployment process, but it requires additional safeguards before production use.
+The actual method is selected from the administrator-maintained project configuration.
 
-### A. Rollback
+## 14.1 Static websites
 
-The current pipeline removes the existing application container before starting the replacement.
+Typical workflow:
 
-If the replacement fails, the previous working container may no longer be available.
+1. Check out the repository.
+2. Verify the required website files.
+3. Copy the files into a new release directory.
+4. Verify file permissions.
+5. Switch the active release using a controlled mechanism.
+6. Check the website's HTTP response.
 
-A rollback mechanism should be implemented before production deployment.
+The application may be served directly by Nginx or another existing web server.
 
-### B. Deployment downtime
+Docker is not required for this deployment type.
 
-The current pipeline replaces containers rather than performing a staged deployment.
+## 14.2 Node.js applications
 
-This can cause temporary service interruption.
+Typical workflow:
 
-A blue-green or other controlled deployment strategy should be considered if downtime is unacceptable.
+1. Check out the repository.
+2. Install dependencies using the project's approved lockfile.
+3. Run the production build, if required.
+4. Prepare the release.
+5. Update the project's application service.
+6. Restart only that project's process.
+7. Perform a health check.
 
-### C. Health checks
+The application may use systemd, a process manager or Docker. The actual existing architecture must determine the deployment method.
 
-The current pipeline checks container state and performs a basic HTTP request.
+## 14.3 PHP applications
 
-A production pipeline should use application-specific health checks and verify the expected response.
+Typical workflow:
 
-### D. Docker image versioning
+1. Check out the repository.
+2. Install required dependencies if the application requires them.
+3. Prepare the new release.
+4. Apply the project's deployment configuration.
+5. Run required cache or migration operations according to the application's release procedure.
+6. Reload or restart only the relevant service if required.
+7. Verify the application.
 
-Use explicit image versions or immutable image digests.
+Database migrations require special care. They should not be executed automatically without an agreed migration and rollback strategy.
 
-Avoid depending on mutable tags such as `latest` for controlled releases.
+## 14.4 Docker applications
 
-### E. Secrets and permissions
+Typical workflow:
 
-- Use Jenkins Credentials for private repository access.
-- Use dedicated deployment identities.
-- Restrict Docker access.
-- Never store passwords, access tokens or agent secrets in the Jenkinsfile.
-- Rotate any credentials that may have been exposed during development.
+1. Check out the repository or retrieve the approved image.
+2. Validate the Docker Compose configuration.
+3. Pull or build the image.
+4. Prepare project-specific environment configuration.
+5. Deploy the project using its approved Compose configuration.
+6. Check container health.
+7. Confirm the application responds.
 
-### F. Deployment paths and network
+Each Docker application must have unique container names, networks, volumes and port assignments where applicable.
 
-The current Jenkinsfile contains fixed paths:
+Never use a generic container name such as `app` for every project.
+
+---
+
+# 15. Configure project onboarding
+
+Before a new project can be deployed, an administrator should register it.
+
+A project onboarding checklist should include:
+
+1. Assign a unique project identifier.
+2. Record its Git repository.
+3. Define the permitted branches.
+4. Identify the application type.
+5. Identify its deployment directory.
+6. Identify the service or container that belongs to it.
+7. Define its configuration requirements.
+8. Define its health-check method.
+9. Define its rollback procedure.
+10. Approve the required deployment permissions.
+
+Example:
+
+| Setting | Example |
+|---|---|
+| Project ID | `project-a` |
+| Repository | `https://github.com/company/project-a.git` |
+| Branch | `development` |
+| Deployment type | `docker-compose` |
+| Deployment root | `/srv/deployments/project-a` |
+| Service identity | `project-a-web` |
+| Health check | Approved project health endpoint |
+
+This is an example registration record, not an existing project configuration.
+
+A new project should not be deployable until its registration and permissions have been reviewed.
+
+---
+
+# 16. Configure GitHub webhook integration
+
+A webhook can automatically trigger Jenkins when a repository receives a push.
+
+This is optional. Manual deployment should work before webhook automation is introduced.
+
+## 16.1 Requirements
+
+- Jenkins must be reachable by the Git provider through an approved HTTPS route.
+- The webhook endpoint must be protected.
+- The appropriate Jenkins integration must be installed.
+- The job must be configured to respond to the intended event.
+- The deployment branch must be explicitly controlled.
+
+Do not expose Jenkins' port 8080 directly to the public internet just to enable webhooks.
+
+## 16.2 Jenkins configuration
+
+For a GitHub-integrated Jenkins job:
+
+1. Open the job configuration.
+2. Locate **Build Triggers**.
+3. Enable the appropriate GitHub hook trigger.
+4. Save the configuration.
+
+The GitHub integration commonly uses the endpoint:
 
 ```text
-/var/jenkins_home/deployment-files/
+https://JENKINS_DOMAIN/github-webhook/
 ```
 
-It also uses a fixed Docker network:
+The actual URL depends on the approved Jenkins domain and reverse proxy configuration.
+
+## 16.3 GitHub configuration
+
+1. Open the repository on GitHub.
+2. Navigate to **Settings**.
+3. Select **Webhooks**.
+4. Add a webhook.
+5. Enter the approved Jenkins webhook URL.
+6. Select the appropriate content type.
+7. Select the intended push event.
+8. Save and test delivery.
+
+The exact trigger configuration must match the installed integration and the job type.
+
+**Branch caution:** A webhook event does not automatically make a normal Jenkins string or choice parameter select the pushed branch. The final pipeline must deliberately determine and validate the branch or commit to deploy. Never assume that a push to one branch will automatically deploy that branch just because the job has a `GIT_BRANCH` parameter.
+
+---
+
+# 17. Test the deployment system
+
+Do not begin by deploying an existing website.
+
+Create a separate test project and use it to verify the complete deployment process.
+
+## 17.1 Initial Jenkins test
+
+Run a job that performs only:
+
+- Parameter validation.
+- Git checkout.
+- File inspection.
+- Project registry validation.
+
+Confirm that the job completes without changing any hosted service.
+
+## 17.2 Test deployment isolation
+
+Register a test project.
+
+Deploy it and confirm:
+
+- Its release directory is created.
+- Its deployment files are correct.
+- Its service or container starts.
+- Its health check passes.
+- Existing projects remain available.
+
+## 17.3 Test failure handling
+
+Introduce a controlled failure in the test environment.
+
+Confirm:
+
+- Jenkins marks the build as failed.
+- The error is visible in the build console.
+- The previous release remains available.
+- Rollback restores the previous working version.
+- Other projects remain unaffected.
+
+## 17.4 Test repeated deployment
+
+Deploy the same test project again.
+
+Confirm that repeated builds do not create conflicting container names, overwrite unrelated directories or cause unexpected service restarts.
+
+---
+
+# 18. Monitoring and troubleshooting
+
+## 18.1 Jenkins service status
+
+```bash
+sudo systemctl status jenkins
+```
+
+## 18.2 Jenkins logs
+
+```bash
+sudo journalctl -u jenkins -f
+```
+
+Use this to follow Jenkins service logs while troubleshooting.
+
+## 18.3 Docker status
+
+```bash
+sudo systemctl status docker
+sudo docker ps -a
+```
+
+## 18.4 Container logs
+
+```bash
+sudo docker logs CONTAINER_NAME
+```
+
+Replace `CONTAINER_NAME` with the actual project container.
+
+## 18.5 Nginx validation
+
+```bash
+sudo nginx -t
+```
+
+If valid, Nginx should report that the configuration test succeeded.
+
+Inspect the active configuration:
+
+```bash
+sudo nginx -T
+```
+
+Do not change or reload the shared reverse proxy as part of a project deployment unless that project's approved procedure requires it.
+
+## 18.6 Common issues
+
+| Issue | What to inspect |
+|---|---|
+| Jenkins fails to start | Java version, port conflict and system logs. |
+| Git checkout fails | Repository URL, branch and credentials. |
+| Permission denied | Directory ownership and restricted deployment permissions. |
+| Docker command fails | Docker service, deployment wrapper and Docker permissions. |
+| Nginx configuration fails | Configuration syntax and conflicting server definitions. |
+| Application unavailable | Application logs, port bindings and health checks. |
+| Wrong branch deployed | Webhook event handling and branch validation. |
+| Another website becomes unavailable | Container names, port conflicts, shared directories and shared service restarts. |
+
+---
+
+# 19. Backup and rollback strategy
+
+A successful deployment system must have a recovery strategy.
+
+Before activating a new release:
+
+1. Identify the currently active release.
+2. Preserve its files and configuration.
+3. Prepare the new release separately.
+4. Run required validation.
+5. Activate the new release.
+6. Run the health check.
+7. Restore the previous release if the check fails.
+
+For filesystem-based applications, a release structure may look like:
 
 ```text
-local-release_release-network
+/srv/deployments/project-a/
+
+├── releases/
+│   ├── release-001/
+│   ├── release-002/
+│   └── release-003/
+│
+├── shared/
+│   └── application-data/
+│
+└── current
 ```
 
-And a fixed published port:
+The `current` entry can point to the active release using a controlled symbolic-link switch.
 
-```text
-8081:80
-```
+For Docker-based applications, preserve the previous known-good image reference and Compose configuration.
 
-These must be reviewed against the company's infrastructure before deployment.
+Database backups and database rollback must be treated separately. Restoring application files does not automatically restore database state.
 
-### G. Application compatibility
+Define:
 
-The application image must be checked to ensure it supports the Nginx configuration mount.
+- How many releases to retain.
+- How often backups are taken.
+- Where backups are stored.
+- Who can restore them.
+- How restoration is tested.
 
-The default `nginx:alpine` image is suitable for demonstrating the current reverse proxy arrangement, but it should not be assumed to represent the company's actual application image.
+---
 
-## 26. Final Handover Checklist
+# 20. Security recommendations
 
-### Infrastructure
+The staging VPS hosts multiple projects, so deployment security is important.
 
-- [ ] Ubuntu Server prepared.
-- [ ] Docker Engine installed and running.
-- [ ] Java installed.
-- [ ] Jenkins installed and configured.
-- [ ] Jenkins deployment agent available.
-- [ ] Docker permissions configured.
-- [ ] Deployment directory created.
-- [ ] Docker network created.
-- [ ] Required ports checked.
+Recommended controls:
 
-### Jenkins
+- Do not run Jenkins as root.
+- Restrict Jenkins management access.
+- Use HTTPS for the management interface.
+- Use separate credentials for Git and deployment operations.
+- Do not store passwords or tokens in the Jenkinsfile.
+- Avoid unrestricted Docker group membership.
+- Do not give Jenkins unrestricted sudo access.
+- Use root-owned deployment scripts.
+- Restrict deployment paths to registered projects.
+- Do not accept arbitrary shell commands as parameters.
+- Keep project environment files and secrets outside public repositories.
+- Restrict access to backups and deployment directories.
+- Maintain logs of deployment requests and results.
+- Regularly update Jenkins, plugins and Docker.
+- Review permissions whenever a new project is onboarded.
 
+---
+
+# 21. Final deployment checklist
+
+## Server preparation
+
+- [ ] Ubuntu version and resources verified.
+- [ ] Existing websites and services documented.
+- [ ] Existing Nginx configuration backed up.
+- [ ] Existing Docker workloads documented.
+- [ ] Required ports identified.
+- [ ] Jenkins installed and running.
+- [ ] Java 21 installed.
+- [ ] Docker installed if required.
+- [ ] Firewall and network access reviewed.
+
+## Jenkins configuration
+
+- [ ] Administrator account created.
 - [ ] Required plugins installed.
-- [ ] Deployment agent labelled `deployment-agent`.
-- [ ] GitHub repository configured.
-- [ ] Jenkinsfile retrieved from `main`.
-- [ ] Parameters verified.
-- [ ] File mappings verified.
-- [ ] First manual build completed.
+- [ ] Git credentials configured.
+- [ ] Pipeline job created.
+- [ ] Jenkinsfile retrieved from SCM.
+- [ ] Parameters configured.
+- [ ] Branch selection validated.
+- [ ] Restricted deployment interface configured.
 
-### Deployment
+## Deployment framework
 
-- [ ] Application image verified.
-- [ ] Nginx configuration syntax validated.
-- [ ] Application container running.
-- [ ] Reverse proxy container running.
-- [ ] Both containers connected to the expected network.
-- [ ] HTTP connectivity tested.
-- [ ] Application-specific health check implemented.
+- [ ] Project registry created.
+- [ ] Project-specific directories created.
+- [ ] Deployment permissions configured.
+- [ ] Deployment scripts reviewed.
+- [ ] Application deployment procedures registered.
+- [ ] Health checks implemented.
+- [ ] Rollback implemented and tested.
+- [ ] Existing projects protected from unrelated deployments.
 
-### Production integration
+## Automation
 
-- [ ] GitHub webhook configured, if required.
-- [ ] Branch deployment policy defined.
-- [ ] HTTPS and access control configured.
-- [ ] Rollback mechanism implemented.
-- [ ] Logging and monitoring configured.
-- [ ] Production approval obtained.
+- [ ] Manual test build successful.
+- [ ] Test project deployment successful.
+- [ ] Failure handling tested.
+- [ ] Rollback tested.
+- [ ] Repeated deployment tested.
+- [ ] Webhook configured if required.
+- [ ] Webhook branch handling tested.
+- [ ] Deployment logs accessible.
 
 ---
 
-# 27. Conclusion
+# 22. Conclusion
 
-The project provides a Jenkins-based deployment automation workflow that integrates GitHub, Docker and Nginx.
+The completed setup should provide a centralized Jenkins deployment system on the staging VPS.
 
-The Jenkins pipeline retrieves configuration files, validates them, pulls the selected Docker image, deploys the application and reverse proxy containers, and performs a basic HTTP connectivity check.
+Jenkins will manage the workflow, while the Jenkinsfile defines the pipeline and controlled deployment scripts handle the privileged operations.
 
-The repository and this handover document provide the implementation files and the instructions required to configure the solution on an Ubuntu Server.
+The framework will support multiple independently deployed projects, rather than being hardcoded to one website or application type.
 
-The receiving team should first reproduce the manual deployment on a non-production environment. Once the deployment is verified, the pipeline can be adapted to the company's application image, infrastructure, access controls and release policies.
+The existing local Jenkins proof of concept provides the foundation for this implementation. Its Git checkout, parameter validation, file mapping, Docker and Nginx validation work can be reused where appropriate. However, its local paths, generic container names, shared network assumptions and destructive container replacement logic must be adapted before staging deployment.
 
-**Current status:** Core deployment automation demonstrated in a proof of concept. Company-server installation, application-specific integration, automatic triggers and production safeguards remain to be completed.
+The staging setup should be considered ready only after an isolated test project has been deployed successfully, failure recovery has been tested, and existing websites have been confirmed unaffected.
+
+---
+
+# 23. Official references
+
+- Jenkins Linux installation: https://www.jenkins.io/doc/book/installing/linux/
+- Jenkins Pipeline getting started: https://www.jenkins.io/doc/book/pipeline/getting-started/
+- Jenkinsfile documentation: https://www.jenkins.io/doc/book/pipeline/jenkinsfile/
+- Docker Engine installation on Ubuntu: https://docs.docker.com/engine/install/ubuntu/
+- Docker post-installation security considerations: https://docs.docker.com/engine/install/linux-postinstall/
+
